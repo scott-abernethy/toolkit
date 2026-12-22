@@ -203,7 +203,9 @@ fn extract_columns(row: &postgres::Row) -> Vec<String> {
 }
 
 fn row_to_cells(row: &postgres::Row) -> Vec<Value> {
-    (0..row.columns().len()).map(|i| cell_to_json(row, i)).collect()
+    (0..row.columns().len())
+        .map(|i| cell_to_json(row, i))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -224,13 +226,8 @@ fn exec_query(
 // ---------------------------------------------------------------------------
 
 pub fn run_query(config: &ConnConfig, sql: &str) -> Result<QueryResponse> {
-    // Authorise every write target individually. Multi-statement input like
-    // `INSERT INTO allowed; DELETE FROM forbidden` only passes if every
-    // target is on the allowlist.
-    let targets = sql::detect_write_targets(sql);
-    for table in &targets {
-        sql::assert_write_allowed(config.writable_tables.as_ref(), table)?;
-    }
+    // Every write must be on the allowlist.
+    let targets = sql::authorise(sql, sql::Dialect::Postgres, config.writable_tables.as_ref())?;
 
     let raw = if targets.is_empty() {
         exec_query(config, sql, &[])?

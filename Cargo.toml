@@ -1,9 +1,11 @@
 [workspace]
 members = [
+    "crates/auth0",
     "crates/common",
     "crates/daemon",
     "crates/dbr",
     "crates/msql",
+    "crates/op",
     "crates/psql",
     "crates/toolkit",
 ]

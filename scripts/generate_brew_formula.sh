@@ -80,6 +80,8 @@ class Toolkit < Formula
     bin.install "tkpsql"
     bin.install "tkmsql"
     bin.install "tkdbr"
+    bin.install "tkop"
+    bin.install "tkauth0"
     bin.install "toolkit-daemon"
     libexec.install "libexec/setup-daemon.sh"
   end

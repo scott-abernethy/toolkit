@@ -22,7 +22,7 @@ tkpsql --conn prod describe --table users
 tkpsql --conn prod describe --table myschema.users   # schema-qualified
 ```
 
-By default all connections are strictly read-only — write statements are rejected at both the tool level and the PostgreSQL session level. To permit writes on specific tables, add a `writable_tables` list to the connection config (see [configuration](configuration.md)). Writes to any table not in that list are rejected by the tool before the query reaches the database.
+By default all connections are strictly read-only — write statements are rejected at both the tool level and the PostgreSQL session level. Statements toolkit doesn't recognise are rejected too. To permit writes on specific tables, add a `writable_tables` list to the connection config (see [configuration](configuration.md)). Writes to any table not in that list are rejected by the tool before the query reaches the database.
 
 Output is compact JSON:
 
@@ -50,12 +50,41 @@ tkmsql --conn onprem describe --table users
 tkmsql --conn onprem describe --table dbo.users   # schema-qualified
 ```
 
-By default all connections are strictly read-only — write and DDL statements (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, EXEC) are rejected at the tool level before the query reaches the database. For strongest protection, use a SQL login with only the `db_datareader` role. To permit writes on specific tables, add a `writable_tables` list to the connection config (see [configuration](configuration.md)).
+By default all connections are strictly read-only — write and DDL statements (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, EXEC) are rejected at the tool level before the query reaches the database. So are statements toolkit doesn't recognise, and `OPENQUERY`, `OPENROWSET` and `OPENDATASOURCE`, which can run SQL on another server. SQL Server has no read-only session mode, so use a SQL login with only the `db_datareader` role: that is the real boundary, and the tool's check is a safety net. To permit writes on specific tables, add a `writable_tables` list to the connection config (see [configuration](configuration.md)).
 
 Output is compact JSON, same format as `tkpsql`:
 
 ```json
 {"rows":[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}],"count":2}
+```
+
+## tkop
+
+```sh
+tkop vaults
+tkop items --vault Agents [--tag db]
+
+# Field labels, types and op:// references. Values are never returned.
+tkop describe --item "Prod DB" --vault Agents
+```
+
+```json
+{"id":"i1","title":"Prod DB","vault":"Agents","fields":[{"label":"password","type":"CONCEALED","ref":"op://Agents/Prod DB/password"}]}
+```
+
+`--vault` is required when the service account can see more than one vault.
+
+## tkauth0
+
+```sh
+# Resources: actions, apis, apps, connections, logs, orgs, roles, users
+tkauth0 list apps [--limit 25] [--page 0]
+tkauth0 list logs --query 'type:f'
+tkauth0 list users --query 'email:"jane@example.com"'
+
+# Full object, with secrets redacted
+tkauth0 get apps --id <client_id>
+tkauth0 get users --id 'auth0|123'
 ```
 
 ## toolkit (Daemon Management)
@@ -146,6 +175,7 @@ tkdbr --conn prod warehouses list
 tkdbr --conn prod warehouses get --warehouse-id abc-123
 
 # Manage Databricks bundles (uses bundle_target from config, defaults to "local")
+# Requires allow_bundles: true in config.
 # Bundle commands run in the caller's current directory so they can see the local bundle files.
 tkdbr --conn prod bundle validate
 tkdbr --conn prod bundle deploy
@@ -154,4 +184,4 @@ tkdbr --conn prod bundle run my-job
 tkdbr --conn prod bundle destroy
 ```
 
-Output is compact, agent-friendly JSON optimized for token efficiency. All read operations are safe; only `jobs trigger` requires explicit permission via `allow_job_runs = true` in config.
+Output is compact, agent-friendly JSON optimized for token efficiency. Reads are allowed by default. `jobs trigger` needs `allow_job_runs: true` and bundle commands need `allow_bundles: true`, which also lets the agent read that connection's token.

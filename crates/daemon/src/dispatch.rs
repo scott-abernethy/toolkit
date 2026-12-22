@@ -28,6 +28,8 @@ pub async fn dispatch(req: Request) -> Response {
         "psql" => dispatch_psql(req).await,
         "msql" => dispatch_msql(req).await,
         "dbr" => dispatch_dbr(req).await,
+        "op" => dispatch_op(req).await,
+        "auth0" => dispatch_auth0(req).await,
         "guard" => dispatch_guard(req).await,
         "meta" => dispatch_meta(req).await,
         other => Response::err_class(format!("unknown tool: {other}"), "unknown_tool"),
@@ -287,31 +289,6 @@ enum DbrOp {
         #[serde(default = "default_unity_limit")]
         limit: u32,
     },
-    #[serde(rename = "bundle/validate")]
-    BundleValidate {
-        #[serde(default)]
-        cwd: Option<String>,
-    },
-    #[serde(rename = "bundle/deploy")]
-    BundleDeploy {
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        force: bool,
-    },
-    #[serde(rename = "bundle/destroy")]
-    BundleDestroy {
-        #[serde(default)]
-        cwd: Option<String>,
-    },
-    #[serde(rename = "bundle/run")]
-    BundleRun {
-        name: String,
-        #[serde(default)]
-        only: Option<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-    },
     #[serde(rename = "bundle/context")]
     BundleContext,
     #[serde(rename = "auth/store_tokens")]
@@ -382,21 +359,6 @@ fn dispatch_dbr_sync(config: &tkdbr::ConnConfig, op: DbrOp) -> Response {
             warehouse_id,
             limit,
         } => to_value_result(tkdbr::query(config, &sql, warehouse_id.as_deref(), limit)),
-        DbrOp::BundleValidate { cwd } => {
-            to_value_result(tkdbr::bundle_validate(config, cwd.as_deref()))
-        }
-        DbrOp::BundleDeploy { cwd, force } => {
-            to_value_result(tkdbr::bundle_deploy(config, cwd.as_deref(), force))
-        }
-        DbrOp::BundleDestroy { cwd } => {
-            to_value_result(tkdbr::bundle_destroy(config, cwd.as_deref()))
-        }
-        DbrOp::BundleRun { name, only, cwd } => to_value_result(tkdbr::bundle_run(
-            config,
-            &name,
-            only.as_deref(),
-            cwd.as_deref(),
-        )),
         DbrOp::BundleContext => to_value_result(tkdbr::bundle_context(config)),
         DbrOp::AuthStoreTokens(tokens) => {
             to_value_result(tkdbr::store_oauth_tokens(&config.conn_name, &tokens))
@@ -413,6 +375,95 @@ fn dispatch_dbr_sync(config: &tkdbr::ConnConfig, op: DbrOp) -> Response {
 }
 
 // ---------------------------------------------------------------------------
+// op dispatch (1Password) — metadata only; no op returns a field value
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum OpOp {
+    Vaults,
+    Items {
+        #[serde(default)]
+        vault: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    Describe {
+        item: String,
+        #[serde(default)]
+        vault: Option<String>,
+    },
+}
+
+async fn dispatch_op(req: Request) -> Response {
+    let op: OpOp = match parse_op("op", &req.op, &req.params) {
+        Ok(o) => o,
+        Err(e) => return Response::err_class(e, "invalid_request"),
+    };
+    let config = match tkop::load_config(req.conn.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return Response::err_class(e.message(), e.class()),
+    };
+    tokio::task::block_in_place(|| match op {
+        OpOp::Vaults => to_value_result(tkop::list_vaults(&config)),
+        OpOp::Items { vault, tag } => {
+            to_value_result(tkop::list_items(&config, vault.as_deref(), tag.as_deref()))
+        }
+        OpOp::Describe { item, vault } => {
+            to_value_result(tkop::describe_item(&config, &item, vault.as_deref()))
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// auth0 dispatch — GET only, against a fixed set of resources
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Auth0Op {
+    List {
+        resource: tkauth0::Resource,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default = "default_jobs_limit")]
+        limit: u32,
+        #[serde(default)]
+        page: u32,
+    },
+    Get {
+        resource: tkauth0::Resource,
+        id: String,
+    },
+}
+
+async fn dispatch_auth0(req: Request) -> Response {
+    let op: Auth0Op = match parse_op("auth0", &req.op, &req.params) {
+        Ok(o) => o,
+        Err(e) => return Response::err_class(e, "invalid_request"),
+    };
+    let config = match tkauth0::load_config(req.conn.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return Response::err_class(e.message(), e.class()),
+    };
+    tokio::task::block_in_place(|| match op {
+        Auth0Op::List {
+            resource,
+            query,
+            limit,
+            page,
+        } => to_value_result(tkauth0::list(
+            &config,
+            resource,
+            query.as_deref(),
+            limit,
+            page,
+        )),
+        Auth0Op::Get { resource, id } => to_value_result(tkauth0::get(&config, resource, &id)),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // guard dispatch
 // ---------------------------------------------------------------------------
 
@@ -420,6 +471,7 @@ fn dispatch_dbr_sync(config: &tkdbr::ConnConfig, op: DbrOp) -> Response {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum GuardOp {
     Config { app: String },
+    Exec { app: String, args: Vec<String> },
     List,
 }
 
@@ -432,10 +484,33 @@ async fn dispatch_guard(req: Request) -> Response {
     match op {
         GuardOp::Config { app } => {
             let conn = req.conn.as_deref();
-            tokio::task::block_in_place(|| to_value_result(common::guard::load_config(&app, conn)))
+            tokio::task::block_in_place(|| {
+                to_value_result(common::guard::config_for_caller(&app, conn))
+            })
+        }
+        GuardOp::Exec { app, args } => {
+            let conn = req.conn.as_deref();
+            tokio::task::block_in_place(|| to_value_result(guard_exec(&app, conn, &args)))
         }
         GuardOp::List => tokio::task::block_in_place(list_guard_apps),
     }
+}
+
+fn guard_exec(
+    app: &str,
+    conn: Option<&str>,
+    args: &[String],
+) -> ToolkitResult<common::guard::ExecOutput> {
+    let config = common::guard::load_config(app, conn)?;
+    // Resolve the config file as well as its directory, in case it is a link.
+    let config_file = common::config::config_path()?;
+    let real_file = config_file.canonicalize().unwrap_or_default();
+    let error_log = common::errorlog::path();
+    let protected: Vec<_> = [&config_file, &real_file, &error_log]
+        .into_iter()
+        .filter_map(|p| p.parent())
+        .collect();
+    common::guard::run_in_daemon(&config, args, &protected)
 }
 
 /// List all guard-configured apps by scanning config for sections
@@ -465,6 +540,9 @@ fn list_guard_apps() -> Response {
             Some(s) => s,
             None => continue,
         };
+        if common::guard::DAEMON_ONLY_SECTIONS.contains(&app) {
+            continue;
+        }
         let conns = match section_val.as_mapping() {
             Some(m) => m,
             None => continue,
@@ -546,50 +624,15 @@ mod tests {
     }
 
     #[test]
-    fn dbr_bundle_run_with_cwd_parses() {
-        let op: DbrOp = parse_op(
-            "dbr",
+    fn dbr_bundle_commands_do_not_run_in_the_daemon() {
+        // A bundle can define build commands, which would run as `_toolkit`.
+        for op in [
+            "bundle/validate",
+            "bundle/deploy",
+            "bundle/destroy",
             "bundle/run",
-            &json!({"name": "data_migration_refresh", "cwd": "/tmp"}),
-        )
-        .unwrap();
-        match op {
-            DbrOp::BundleRun { name, only, cwd } => {
-                assert_eq!(name, "data_migration_refresh");
-                assert!(only.is_none());
-                assert_eq!(cwd.as_deref(), Some("/tmp"));
-            }
-            _ => panic!("expected BundleRun"),
-        }
-    }
-
-    #[test]
-    fn dbr_bundle_deploy_without_cwd_defaults_to_none() {
-        let op: DbrOp = parse_op("dbr", "bundle/deploy", &json!({})).unwrap();
-        match op {
-            DbrOp::BundleDeploy { cwd, force } => {
-                assert!(cwd.is_none());
-                assert!(!force);
-            }
-            _ => panic!("expected BundleDeploy"),
-        }
-    }
-
-    #[test]
-    fn dbr_bundle_deploy_force_parses() {
-        let op: DbrOp = parse_op("dbr", "bundle/deploy", &json!({"force": true})).unwrap();
-        match op {
-            DbrOp::BundleDeploy { force, .. } => assert!(force),
-            _ => panic!("expected BundleDeploy"),
-        }
-    }
-
-    #[test]
-    fn dbr_bundle_destroy_without_cwd_defaults_to_none() {
-        let op: DbrOp = parse_op("dbr", "bundle/destroy", &json!({})).unwrap();
-        match op {
-            DbrOp::BundleDestroy { cwd } => assert!(cwd.is_none()),
-            _ => panic!("expected BundleDestroy"),
+        ] {
+            assert!(parse_op::<DbrOp>("dbr", op, &json!({"name": "x"})).is_err());
         }
     }
 

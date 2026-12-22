@@ -42,7 +42,7 @@ just install  # install binaries to ~/.cargo/bin
 
 Tagging with `v*` triggers `.github/workflows/release-private-tap.yml` to:
 
-1. Build release binaries (`toolkit`, `tkpsql`, `tkmsql`, `tkdbr`) for macOS Intel + Apple Silicon
+1. Build release binaries (`toolkit`, `tkpsql`, `tkmsql`, `tkdbr`, `tkop`, `tkauth0`) for macOS Intel + Apple Silicon
 2. Upload tarballs to the GitHub release
 3. Regenerate `Formula/toolkit.rb` in your private tap repository
 

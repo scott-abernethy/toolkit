@@ -1,12 +1,27 @@
 use crate::error::{Result, ToolkitError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Serialize)]
+/// Where a guarded CLI runs, and so who can see its credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunIn {
+    /// Inside the daemon. `env` never leaves it, but the CLI has no terminal, no
+    /// stdin, and none of the caller's files or working directory.
+    Daemon,
+    /// As the caller, who can therefore read `env`.
+    Caller,
+}
+
+#[derive(Default, Deserialize, Serialize)]
 pub struct ConnConfig {
     /// Path or name of the CLI command to invoke (e.g. "kubectl", "/usr/local/bin/pup")
     pub command: String,
@@ -19,12 +34,40 @@ pub struct ConnConfig {
     /// Deny rules — if any match, the command is rejected (checked first)
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Required when `env` is set, so that exposing it is a deliberate choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_in: Option<RunIn>,
 }
+
+/// Sections whose credentials must never leave the daemon. `guard/config` returns
+/// the injected environment to the caller, so these can't be used as guard apps.
+pub const DAEMON_ONLY_SECTIONS: &[&str] = &["auth0", "dbr", "msql", "op", "psql"];
 
 /// Load a named connection from the given app section of the shared config.
 /// If `conn` is None and exactly one connection is configured, that one is used.
 pub fn load_config(app: &str, conn: Option<&str>) -> Result<ConnConfig> {
+    if DAEMON_ONLY_SECTIONS.contains(&app) {
+        return Err(ToolkitError::permission(format!(
+            "'{app}' runs inside the daemon; use the tk{app} tool"
+        )));
+    }
     crate::load_named_section(app, conn)
+}
+
+/// The part of a connection's config that may be sent to the caller.
+pub fn config_for_caller(app: &str, conn: Option<&str>) -> Result<ConnConfig> {
+    let mut config = load_config(app, conn)?;
+    match config.run_in {
+        None if !config.env.is_empty() => Err(ToolkitError::config(format!(
+            "'{app}' sets env, so it also needs `run_in: daemon` (credentials stay hidden) \
+             or `run_in: caller` (the agent can read them)"
+        ))),
+        Some(RunIn::Daemon) => {
+            config.env.clear();
+            Ok(config)
+        }
+        _ => Ok(config),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +164,88 @@ pub fn run(config: &ConnConfig, args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Output of a CLI run by the daemon.
+#[derive(Serialize, Deserialize)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: i32,
+}
+
+/// Below the client's 120s read timeout, so the caller sees this error.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(110);
+
+/// Run a guarded CLI inside the daemon and capture its output.
+///
+/// The rules are checked here, not just by the client, because a caller can talk
+/// to the socket directly. The CLI runs as `_toolkit`, whose files include every
+/// credential, so it is sandboxed away from `protected` (toolkit's own files):
+/// otherwise an argument such as `-f <config path>` could print them.
+pub fn run_in_daemon(
+    config: &ConnConfig,
+    args: &[String],
+    protected: &[&Path],
+) -> Result<ExecOutput> {
+    if config.run_in != Some(RunIn::Daemon) {
+        return Err(ToolkitError::permission(
+            "this connection does not set `run_in: daemon`",
+        ));
+    }
+    if config.allow.is_empty() {
+        return Err(ToolkitError::config(
+            "`run_in: daemon` needs at least one allow rule",
+        ));
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    check_rules(config, &arg_refs)?;
+
+    if !cfg!(target_os = "macos") {
+        return Err(ToolkitError::config(
+            "`run_in: daemon` is only supported on macOS",
+        ));
+    }
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-p")
+        .arg(sandbox_profile(protected)?)
+        .arg(&config.command)
+        .args(args)
+        .envs(&config.env)
+        .current_dir("/")
+        .stdin(Stdio::null());
+    let output = crate::cli::output_with_timeout(cmd, &config.command, EXEC_TIMEOUT)?;
+    Ok(ExecOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: output.status.code().unwrap_or(1),
+    })
+}
+
+/// Seatbelt profile denying all file access under `protected`.
+fn sandbox_profile(protected: &[&Path]) -> Result<String> {
+    let mut profile = String::from("(version 1)(allow default)");
+    for path in protected {
+        // Seatbelt matches real paths (/var is a link to /private/var). A path
+        // that doesn't exist yet has nothing in it to protect.
+        let real = match path.canonicalize() {
+            Ok(real) => real,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            // The command runs as this same user, so it can't get there either.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => continue,
+            Err(e) => {
+                return Err(ToolkitError::other(format!(
+                    "cannot protect toolkit's files: {e}"
+                )))
+            }
+        };
+        let real = real
+            .to_str()
+            .filter(|p| !p.contains(['"', '\\']))
+            .ok_or_else(|| ToolkitError::config("unsupported character in a toolkit path"))?;
+        profile.push_str(&format!("(deny file* (subpath \"{real}\"))"));
+    }
+    Ok(profile)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -128,6 +253,7 @@ pub fn run(config: &ConnConfig, args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::ENV_MUTEX;
 
     // -- rule_matches ---------------------------------------------------------
 
@@ -198,6 +324,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec!["get pods".into()],
             deny: vec![],
+            ..Default::default()
         };
         assert!(check_rules(&config, &["get", "pods"]).is_ok());
     }
@@ -209,6 +336,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec![],
             deny: vec![],
+            ..Default::default()
         };
         assert!(check_rules(&config, &["anything", "goes"]).is_ok());
     }
@@ -220,6 +348,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec![],
             deny: vec!["secret|secrets".into()],
+            ..Default::default()
         };
         match check_rules(&config, &["get", "secrets"]) {
             Err(ToolkitError::Permission(_)) => {}
@@ -236,6 +365,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec![],
             deny: vec!["--as".into()],
+            ..Default::default()
         };
         match check_rules(&config, &["get", "pods", "--as=admin"]) {
             Err(ToolkitError::Permission(_)) => {}
@@ -252,6 +382,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec![],
             deny: vec!["eyJsensitive".into()],
+            ..Default::default()
         };
         match check_rules(&config, &["get", "pods", "--token=eyJsensitive"]) {
             Err(ToolkitError::Permission(_)) => {}
@@ -269,6 +400,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec![],
             deny: vec!["key".into()],
+            ..Default::default()
         };
         // The annotation arg has `key=value` but the literal token is the
         // whole string, so a `key` deny rule must NOT match.
@@ -282,6 +414,7 @@ mod tests {
             env: HashMap::new(),
             allow: vec!["get pods".into()],
             deny: vec![],
+            ..Default::default()
         };
         match check_rules(&config, &["delete", "pods"]) {
             Err(ToolkitError::Permission(_)) => {}
@@ -290,6 +423,90 @@ mod tests {
     }
 
     // -- load_config ----------------------------------------------------------
+
+    #[test]
+    fn test_load_config_refuses_daemon_only_sections() {
+        // Refused before the config is read, so no credential can be returned.
+        for app in DAEMON_ONLY_SECTIONS {
+            match load_config(app, None) {
+                Err(ToolkitError::Permission(_)) => {}
+                Err(other) => panic!("expected Permission, got {other:?}"),
+                Ok(_) => panic!("{app} config must not be served to guard"),
+            }
+        }
+    }
+
+    fn daemon_config(command: &str, allow: &[&str]) -> ConnConfig {
+        ConnConfig {
+            command: command.into(),
+            env: HashMap::from([("SECRET".into(), "s3cret".into())]),
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            run_in: Some(RunIn::Daemon),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_config_for_caller_exposes_env_only_when_asked() {
+        let file = tempfile::NamedTempFile::with_suffix(".yaml").unwrap();
+        std::fs::write(
+            file.path(),
+            "app:\n\
+             \x20 unset: {command: x, env: {K: s3cret}}\n\
+             \x20 daemon: {command: x, env: {K: s3cret}, run_in: daemon}\n\
+             \x20 caller: {command: x, env: {K: s3cret}, run_in: caller}\n\
+             \x20 noenv: {command: x}\n",
+        )
+        .unwrap();
+        let _guard = ENV_MUTEX.lock().unwrap();
+        std::env::set_var("TOOLKIT_CONFIG", file.path());
+        let view = |conn| config_for_caller("app", Some(conn));
+        let (unset, daemon, caller, noenv) =
+            (view("unset"), view("daemon"), view("caller"), view("noenv"));
+        std::env::remove_var("TOOLKIT_CONFIG");
+
+        let err = unset.err().expect("env without run_in must be refused");
+        assert!(!err.message().contains("s3cret"));
+        assert!(daemon.unwrap().env.is_empty());
+        assert_eq!(caller.unwrap().env["K"], "s3cret");
+        assert!(noenv.is_ok());
+    }
+
+    #[test]
+    fn test_run_in_daemon_enforces_rules_itself() {
+        let args = ["delete".to_string()];
+        let run = |config: &ConnConfig| run_in_daemon(config, &args, &[]).err().unwrap();
+        assert_eq!(
+            run(&daemon_config("/bin/echo", &["get"])).class(),
+            "permission"
+        );
+        assert_eq!(run(&daemon_config("/bin/echo", &[])).class(), "config");
+        let caller = ConnConfig {
+            run_in: Some(RunIn::Caller),
+            ..daemon_config("/bin/echo", &["delete"])
+        };
+        assert_eq!(run(&caller).class(), "permission");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_run_in_daemon_cannot_read_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("config.yaml");
+        std::fs::write(&secret, "s3cret").unwrap();
+        // Through a link from an unprotected directory, as an agent might try.
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let args = ["-n".to_string(), link.to_str().unwrap().to_string()];
+        let config = daemon_config("/bin/cat", &["-n"]);
+        let open = run_in_daemon(&config, &args, &[]).unwrap();
+        assert!(open.stdout.contains("s3cret"));
+        let closed = run_in_daemon(&config, &args, &[dir.path()]).unwrap();
+        assert_ne!(closed.code, 0);
+        assert!(!closed.stdout.contains("s3cret"));
+    }
 
     #[test]
     fn test_load_config_single_connection() {
@@ -351,6 +568,7 @@ mod tests {
                 "--kubeconfig".into(),
                 "--as".into(),
             ],
+            ..Default::default()
         };
 
         // Warmup avoids counting one-time branch predictor/cache effects.
@@ -370,7 +588,4 @@ mod tests {
             "average latency {avg_us:.2}us exceeds {TARGET_US}us target"
         );
     }
-
-    /// Mutex to serialise tests that read/write process-global env vars.
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

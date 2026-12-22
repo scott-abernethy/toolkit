@@ -62,11 +62,13 @@ jobs:
           cp "target/${TARGET}/release/tkpsql"         dist/
           cp "target/${TARGET}/release/tkmsql"         dist/
           cp "target/${TARGET}/release/tkdbr"          dist/
+          cp "target/${TARGET}/release/tkop"           dist/
+          cp "target/${TARGET}/release/tkauth0"        dist/
           cp "target/${TARGET}/release/toolkit-daemon" dist/
           cp scripts/setup-daemon.sh dist/libexec/setup-daemon.sh
           chmod +x dist/libexec/setup-daemon.sh
           tar -C dist -czf "toolkit-${VERSION}-${ASSET_SUFFIX}.tar.gz" \
-            toolkit tkpsql tkmsql tkdbr toolkit-daemon libexec
+            toolkit tkpsql tkmsql tkdbr tkop tkauth0 toolkit-daemon libexec
           shasum -a 256 "toolkit-${VERSION}-${ASSET_SUFFIX}.tar.gz" > "toolkit-${VERSION}-${ASSET_SUFFIX}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4

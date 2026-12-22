@@ -5,8 +5,9 @@ and dispatches tool requests over a UNIX socket. AI agents connect to the socket
 daemon reads the config file and calls the appropriate library on their behalf.
 
 All toolkit operations route through the daemon — native clients (`tkpsql`, `tkmsql`,
-`tkdbr`) send requests directly, and `toolkit guard` fetches config from the daemon
-before executing wrapped CLIs locally.
+`tkdbr`) send requests directly, and `toolkit guard` either has
+the daemon run the wrapped CLI (`run_in: daemon`) or fetches its config and runs it
+locally (`run_in: caller`).
 
 Full daemon-side error logs are written to:
 

@@ -20,7 +20,7 @@ Toolkit is a **safety layer** between AI agents and sensitive services. It reduc
 ### Tool boundary (action boundary)
 
 - Native clients (`tkpsql`, `tkmsql`, `tkdbr`) dispatch typed requests via daemon operations.
-- `toolkit guard` applies token-based allow/deny rules before invoking wrapped CLIs.
+- `toolkit guard` applies token-based allow/deny rules before invoking wrapped CLIs. With `run_in: daemon`, the daemon applies them and the credentials stay there.
 - SQL write checks and table allowlists run before backend execution.
 
 ### Harness boundary (defence-in-depth)
@@ -52,6 +52,8 @@ Toolkit is **not** designed to fully defeat:
 
 ## What toolkit does not enforce
 
+- **Credential hiding where the caller runs the CLI.** Guard connections with `run_in: caller` and Databricks connections with `allow_bundles: true` give the agent the credential. Both are opt-in.
+- **SQL semantics.** The write check reads statements, not what a function, view or allowed procedure does. Use a read-only login.
 - **Per-connection authorization by UID.** `allowed_uids` is coarse-grained.
 - **Network egress controls.** Use OS/network controls for outbound restrictions.
 - **Inference resistance.** Read-only access can still leak sensitive business context.

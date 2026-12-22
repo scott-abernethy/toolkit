@@ -112,9 +112,9 @@ enum ConfigCmd {
     Edit,
     /// Print the daemon config with secrets masked (runs as _toolkit via sudo)
     Show,
-    /// Print a config template for a known app (e.g. psql, dbr, msql)
+    /// Print a config template for a known app (e.g. psql, dbr, msql, op, auth0)
     Template {
-        /// App name (psql, dbr, msql)
+        /// App name (psql, dbr, msql, op, auth0)
         app: String,
     },
 }
@@ -193,7 +193,11 @@ fn run() -> Result<i32> {
                     let elapsed = start.elapsed();
                     eprintln!("[guard] overhead: {:.1}ms", elapsed.as_secs_f64() * 1000.0);
                 }
-                guard::run(&config, &args)
+                if config.run_in == Some(guard::RunIn::Daemon) {
+                    guard::run_via_daemon(&app, conn.as_deref(), &args)
+                } else {
+                    guard::run(&config, &args)
+                }
             }
         },
     }
@@ -251,6 +255,7 @@ fn cmd_install() -> Result<()> {
         println!("      command: kubectl");
         println!("      env:");
         println!("        KUBECONFIG: /path/to/kubeconfig");
+        println!("      run_in: caller   # or daemon, to hide env from the agent");
         println!("      allow:");
         println!("        - \"get pod|pods\"");
         println!("      deny:");
@@ -464,8 +469,8 @@ dbr:
       # Token-based auth (alternative to external-browser):
       # DATABRICKS_AUTH_TYPE: pat
       # DATABRICKS_TOKEN: dapi...
-    allow: []
-    deny: []
+    # allow_job_runs: true
+    # allow_bundles: true   # lets the agent read this connection's token
 "
         }
         "msql" => {
@@ -483,9 +488,31 @@ msql:
     writable_tables: []
 "
         }
+        "op" => {
+            "\
+op:
+  dev:
+    command: /usr/local/bin/op   # absolute path, root-owned (see docs/configuration.md)
+    env:
+      # Service account with read_items on only the vaults agents may see
+      OP_SERVICE_ACCOUNT_TOKEN: ops_changeme
+"
+        }
+        "auth0" => {
+            "\
+auth0:
+  dev:
+    command: /usr/local/bin/auth0   # absolute path, root-owned; CLI v1.38+
+    env:
+      AUTH0_DOMAIN: my-tenant.us.auth0.com
+      # Machine-to-machine app granted only read:* Management API scopes
+      AUTH0_CLIENT_ID: changeme
+      AUTH0_CLIENT_SECRET: changeme
+"
+        }
         _ => {
             return Err(ToolkitError::not_found(format!(
-                "Unknown app: {}. Known apps: psql, dbr, msql",
+                "Unknown app: {}. Known apps: psql, dbr, msql, op, auth0",
                 app
             )));
         }

@@ -94,12 +94,12 @@ fn sorted_keys<T>(map: &HashMap<String, T>) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde::Deserialize;
 
-    /// Mutex to serialise tests that read/write process-global env vars.
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Held by every test in the crate that sets `TOOLKIT_CONFIG`.
+    pub(crate) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_config_path_env_override() {

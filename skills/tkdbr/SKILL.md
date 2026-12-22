@@ -118,7 +118,7 @@ tkdbr warehouses list --conn <conn>
 
 ### Manage Databricks Bundles
 
-Bundles are deployed workflows defined in YAML. The bundle target (e.g., `local`, `dev`, `prod`) is configured per connection.
+Bundles are deployed workflows defined in YAML. The bundle target (e.g., `local`, `dev`, `prod`) is configured per connection. If bundle commands are "not permitted", the connection lacks `allow_bundles`; ask the user rather than working around it.
 
 ```bash
 # Validate the bundle (checks YAML syntax and references)

@@ -67,6 +67,8 @@ These skills wrap the CLI tools in this repo. They require `just install` to be 
 - **[tkpsql](tkpsql/SKILL.md)** - PostgreSQL queries with safe defaults
 - **[tkmsql](tkmsql/SKILL.md)** - MS SQL Server queries with safe defaults
 - **[tkdbr](tkdbr/SKILL.md)** - Databricks metadata exploration and bundle management
+- **[tkop](tkop/SKILL.md)** - 1Password item metadata and `op://` references, never values
+- **[tkauth0](tkauth0/SKILL.md)** - Read-only Auth0 tenant inspection
 
 ## Workflow Skills
 

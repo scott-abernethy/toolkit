@@ -1,13 +1,12 @@
+use common::cli::{failure_msg, output_with_timeout};
 use common::sql;
 use common::{Result, ToolkitError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
-use wait_timeout::ChildExt;
 
 /// Maximum time to wait for a `databricks` subprocess. Beyond this we kill
 /// the child so a stuck CLI can't pin the daemon's blocking thread pool.
@@ -33,6 +32,9 @@ pub struct ConnConfig {
     pub env: HashMap<String, String>,
     /// Allow triggering job runs via `jobs trigger` (default: false)
     pub allow_job_runs: Option<bool>,
+    /// Allow bundle commands (default: false). They run the Databricks CLI as the
+    /// caller, in the caller's project, so this hands the caller the token.
+    pub allow_bundles: Option<bool>,
     /// Bundle target for bundle commands (e.g. "local", "dev", "prod")
     pub bundle_target: Option<String>,
     /// Tables the agent is permitted to write to (INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/etc).
@@ -189,6 +191,11 @@ fn build_cmd_from_bundle(ctx: &BundleContext) -> Command {
 }
 
 pub fn bundle_context(config: &ConnConfig) -> Result<BundleContext> {
+    if !config.allow_bundles.unwrap_or(false) {
+        return Err(ToolkitError::permission(
+            "bundle commands are not permitted for this connection (set allow_bundles = true in config)",
+        ));
+    }
     Ok(BundleContext {
         command: config.command.clone(),
         env: build_env(config)?,
@@ -196,66 +203,14 @@ pub fn bundle_context(config: &ConnConfig) -> Result<BundleContext> {
     })
 }
 
-/// Spawn a subprocess with piped output, enforce `CLI_TIMEOUT`, and return
-/// its `Output`. Reader threads drain stdout/stderr concurrently so a child
-/// that produces more than the pipe buffer (~64 KiB) can't deadlock on write.
-/// On timeout the child is killed and reaped before we return.
-fn spawn_with_timeout(mut cmd: Command, ctx: &str) -> Result<Output> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolkitError::cli(format!("Failed to run databricks CLI: {}", e)))?;
-
-    let mut stdout_pipe = child.stdout.take().unwrap();
-    let mut stderr_pipe = child.stderr.take().unwrap();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let status = match child
-        .wait_timeout(CLI_TIMEOUT)
-        .map_err(|e| ToolkitError::cli(format!("wait error: {}", e)))?
-    {
-        Some(s) => s,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            common::errorlog::append(
-                &format!("dbr/{}", ctx),
-                &format!("CLI timed out after {}s", CLI_TIMEOUT.as_secs()),
-            );
-            return Err(ToolkitError::cli(format!(
-                "databricks CLI timed out after {}s",
-                CLI_TIMEOUT.as_secs()
-            )));
+/// Run a `databricks` subprocess under `CLI_TIMEOUT`, logging a timeout to the
+/// error log with the call's context.
+fn spawn_with_timeout(cmd: Command, ctx: &str) -> Result<Output> {
+    output_with_timeout(cmd, "databricks", CLI_TIMEOUT).inspect_err(|e| {
+        if e.message().contains("timed out") {
+            common::errorlog::append(&format!("dbr/{}", ctx), e.message());
         }
-    };
-
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
     })
-}
-
-/// Build the failure message for a non-zero exit, preferring stderr.
-fn failure_msg(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stderr.trim().is_empty() {
-        stderr.trim().to_string()
-    } else {
-        stdout.trim().to_string()
-    }
 }
 
 /// Run a `databricks` subcommand and return parsed JSON output.
@@ -276,34 +231,6 @@ fn run_databricks(config: &ConnConfig, args: &[&str]) -> Result<Value> {
 
     serde_json::from_slice::<Value>(&output.stdout)
         .map_err(|e| ToolkitError::cli(format!("Failed to parse CLI output: {}", e)))
-}
-
-/// Run a databricks command that doesn't produce JSON output (e.g. bundle commands).
-/// Returns (stdout, stderr) if successful.
-fn run_databricks_no_json(
-    config: &ConnConfig,
-    args: &[&str],
-    cwd: Option<&str>,
-) -> Result<(String, String)> {
-    let mut cmd = build_cmd(config)?;
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.args(args);
-
-    let ctx = format!("{} {:?}", config.conn_name, args);
-    let output = spawn_with_timeout(cmd, &ctx)?;
-
-    if !output.status.success() {
-        let raw_msg = failure_msg(&output);
-        common::errorlog::append(&format!("dbr/{}", ctx), &raw_msg);
-        return Err(sanitize_cli_error(&raw_msg));
-    }
-
-    Ok((
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ))
 }
 
 fn run_bundle_no_json(
@@ -857,11 +784,11 @@ const QUERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// is on the allowlist. Returns the detected targets so callers can also decide
 /// whether it's safe to append a LIMIT clause.
 fn check_write_permission(config: &ConnConfig, sql: &str) -> Result<Vec<String>> {
-    let write_targets = sql::detect_write_targets(sql);
-    for table in &write_targets {
-        sql::assert_write_allowed(config.writable_tables.as_ref(), table)?;
-    }
-    Ok(write_targets)
+    sql::authorise(
+        sql,
+        sql::Dialect::Databricks,
+        config.writable_tables.as_ref(),
+    )
 }
 
 /// Execute a SQL query via the Statement Execution API.
@@ -1002,63 +929,6 @@ fn build_query_result(raw: &Value) -> Result<Value> {
 // Bundles
 // ---------------------------------------------------------------------------
 
-pub fn bundle_validate(config: &ConnConfig, cwd: Option<&str>) -> Result<Value> {
-    let target = config.get_bundle_target();
-    run_databricks_no_json(config, &["bundle", "validate", "-t", &target], cwd)?;
-    Ok(json!({"ok": true}))
-}
-
-pub fn bundle_deploy(config: &ConnConfig, cwd: Option<&str>, force: bool) -> Result<Value> {
-    let target = config.get_bundle_target();
-    let mut args = vec!["bundle", "deploy", "-t", &target];
-    if force {
-        args.push("--force");
-    }
-    run_databricks_no_json(config, &args, cwd)?;
-    Ok(json!({"ok": true}))
-}
-
-pub fn bundle_destroy(config: &ConnConfig, cwd: Option<&str>) -> Result<Value> {
-    let target = config.get_bundle_target();
-    run_databricks_no_json(
-        config,
-        &["bundle", "destroy", "-t", &target, "--auto-approve"],
-        cwd,
-    )?;
-    Ok(json!({"ok": true}))
-}
-
-pub fn bundle_run(
-    config: &ConnConfig,
-    name: &str,
-    only: Option<&str>,
-    cwd: Option<&str>,
-) -> Result<Value> {
-    let target = config.get_bundle_target();
-    let mut args = vec!["bundle", "run", name, "-t", &target, "--no-wait"];
-
-    if let Some(only_val) = only {
-        args.push("--only");
-        args.push(only_val);
-    }
-
-    let (stdout, stderr) = run_databricks_no_json(config, &args, cwd)?;
-
-    // Extract run ID from output like "Run URL: https://...#job/JOB_ID/run/RUN_ID"
-    // Check both stdout and stderr as databricks CLI outputs to stderr
-    let output = if !stdout.is_empty() { &stdout } else { &stderr };
-    let run_id = output
-        .lines()
-        .find(|line| line.starts_with("Run URL:"))
-        .and_then(|line| line.split("/run/").last().map(|id| id.trim().to_string()));
-
-    if let Some(id) = run_id {
-        Ok(json!({"ok": true, "run_id": id}))
-    } else {
-        Ok(json!({"ok": true}))
-    }
-}
-
 pub fn bundle_validate_local(ctx: &BundleContext, cwd: Option<&str>) -> Result<Value> {
     run_bundle_no_json(ctx, &["bundle", "validate", "-t", &ctx.bundle_target], cwd)?;
     Ok(json!({"ok": true}))
@@ -1131,6 +1001,7 @@ mod tests {
             command: default_databricks_command(),
             env: HashMap::new(),
             allow_job_runs: None,
+            allow_bundles: None,
             bundle_target: None,
             writable_tables,
             conn_name: "test".to_string(),
@@ -1138,9 +1009,24 @@ mod tests {
     }
 
     #[test]
+    fn test_bundle_context_withholds_token_by_default() {
+        let mut config = test_config(None);
+        config.env.insert("DATABRICKS_TOKEN".into(), "tok".into());
+        assert_eq!(bundle_context(&config).unwrap_err().class(), "permission");
+        config.allow_bundles = Some(true);
+        assert_eq!(
+            bundle_context(&config).unwrap().env["DATABRICKS_TOKEN"],
+            "tok"
+        );
+    }
+
+    #[test]
     fn test_check_write_permission_allows_select() {
         let config = test_config(None);
-        assert_eq!(check_write_permission(&config, "SELECT * FROM t").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            check_write_permission(&config, "SELECT * FROM t").unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

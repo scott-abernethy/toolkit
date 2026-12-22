@@ -101,6 +101,7 @@ dbr:
       DATABRICKS_TOKEN: dapi...          # personal access token
       DATABRICKS_WAREHOUSE_ID: abc123    # default SQL warehouse for queries
     allow_job_runs: false                # permit jobs trigger (default: false)
+    allow_bundles: false                 # permit bundle commands; exposes the token (default: false)
     bundle_target: dev                   # bundle target (default: "local")
 
   # Connection with selective write access via `tkdbr query` — writes/DDL
@@ -114,10 +115,87 @@ dbr:
       DATABRICKS_WAREHOUSE_ID: abc123
     writable_tables:
       - dit_subjects2
+```
+
+Bundle commands run the Databricks CLI as the caller, inside the caller's project, so `allow_bundles: true` lets the agent read that connection's token. Give such a connection its own token with only the access bundles need, and keep production bundle deploys in CI if you can.
+
+## Write rules
+
+`tkpsql`, `tkmsql` and `tkdbr query` check every statement before it is sent. Each table, view or procedure written to must be in `writable_tables`, and statements toolkit doesn't recognise are refused.
+
+- A bare entry (`orders`) matches that name in any schema. A qualified entry (`sales.orders`) doesn't match `hr.orders`.
+- On SQL Server, a write that names another database (`archive.dbo.orders`) needs an entry with the same three parts.
+- Allowing a procedure name allows everything that procedure does.
+- On SQL Server, local temp tables (`#t`) and table variables (`@t`) are always writable.
+- Name the table itself in `UPDATE` and `DELETE`, not an alias.
+
+This check catches mistakes. The database login's own permissions are the real boundary.
+
+## tkop
+
+`tkop` lets an agent find 1Password items and their `op://` references. It has no operation that returns a field value. The daemon runs `op`, so the service account token never reaches the agent.
+
+```yaml
+op:
+  dev:
+    command: /usr/local/bin/op
+    env:
+      OP_SERVICE_ACCOUNT_TOKEN: ops_...
+```
+
+Create a service account with read access to only the vaults agents should know about. Vault access can't be changed later; create a new service account instead. Item titles, tags and field labels are visible to the agent, so don't put secrets in them.
+
+## tkauth0
+
+`tkauth0` reads a fixed set of Auth0 resources through `auth0 api get`. The daemon runs the CLI, so the client secret never reaches the agent. Requires Auth0 CLI v1.38 or later.
+
+```yaml
+auth0:
+  dev:
+    command: /usr/local/bin/auth0
+    env:
+      AUTH0_DOMAIN: my-tenant.us.auth0.com
+      AUTH0_CLIENT_ID: ...
+      AUTH0_CLIENT_SECRET: ...
+```
+
+Create a dedicated machine-to-machine app, authorised for the Management API with only the scopes you need:
+
+| Resource | Scope |
+|----------|-------|
+| `actions` | `read:actions` |
+| `apis` | `read:resource_servers` |
+| `apps` | `read:clients` |
+| `connections` | `read:connections` |
+| `logs` | `read:logs` |
+| `orgs` | `read:organizations` |
+| `roles` | `read:roles` |
+| `users` | `read:users` |
+
+- Leave out `read:client_keys` and `read:user_idp_tokens`, so Auth0 itself never returns those secrets. `tkauth0` also redacts them, by key name.
+- Leave out `read:users` and `read:logs` if the agent doesn't need personal data.
+- Redaction can't see secrets hard-coded in Action source or custom database scripts, or stored under ordinary metadata keys.
+- Each call exchanges the client credentials for a new token, which counts towards the tenant's machine-to-machine token quota.
+
+## CLIs run by the daemon
+
+`op`, `auth0`, `databricks` and any guard command with `run_in: daemon` run as `_toolkit`, which can read every credential in the config. Homebrew's `bin` directory is writable by your own user, so an agent could replace a binary there and have the daemon run it. Give the daemon a root-owned copy, and refresh it when you upgrade:
+
+```sh
+sudo install -o root -g wheel -m 755 "$(brew --prefix)/bin/op" /usr/local/bin/op
+sudo install -o root -g wheel -m 755 "$(brew --prefix)/bin/auth0" /usr/local/bin/auth0
+```
 
 ## toolkit guard
 
-The guard wraps any CLI with credential injection and command rules. Connections for guarded apps must include a `command` field.
+The guard wraps any CLI with credential injection and command rules. Connections for guarded apps must include a `command` field. If a connection sets `env`, it must also set `run_in`, which decides who can see those values:
+
+| `run_in` | Runs as | Credentials | Limits |
+|----------|---------|-------------|--------|
+| `daemon` | `_toolkit` | Hidden from the agent | macOS only. Needs at least one `allow` rule. No terminal, stdin, streaming or access to the caller's working directory; 110 second limit |
+| `caller` | You | **The agent can read them** | None |
+
+With `run_in: caller`, `allow` and `deny` catch mistakes but don't contain an agent, which could use the credentials directly.
 
 ```yaml
 kubectl:
@@ -126,6 +204,7 @@ kubectl:
     install_path: "$HOME/.local/bin"   # optional override
     env:
       KUBECONFIG: /path/to/dev.kubeconfig
+    run_in: caller
     allow:
       - "get pod|pods"
       - "get deploy|deployment|deployments"
@@ -140,12 +219,26 @@ kubectl:
   prod:
     command: kubectl
     env:
-      KUBECONFIG: /path/to/prod.kubeconfig
+      KUBECONFIG: /var/lib/toolkit/kube/prod.kubeconfig   # owned by _toolkit, mode 0600
+    run_in: daemon
     allow:
       - "get pod|pods"
     deny:
+      - "exec"
       - "delete"
+      - "secret|secrets"
+      - "--kubeconfig"
+      - "--as"
+      - "-f"
+      - "--filename"
 ```
+
+With `run_in: daemon`:
+
+- The command can't open toolkit's own config or data directories, but it can open anything else `_toolkit` can. Deny flags that take a file path, and keep files such as a kubeconfig outside `/var/lib/toolkit/.config/toolkit`.
+- Install the command where your own user can't replace it (see [above](#clis-run-by-the-daemon)).
+
+Rules match words anywhere in the command, in any order: `get pod|pods` also allows `exec pods -- get`. Always pair `allow` with `deny` rules, and rely on the credential's own permissions.
 
 After adding a guard connection, run `toolkit install` to generate the wrapper scripts (e.g. `tkkubectl-dev`).
 

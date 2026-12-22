@@ -19,7 +19,7 @@ AI coding agents (Claude Code, GitHub Copilot CLI, opencode, etc.) are increasin
 
 Toolkit addresses two distinct surfaces:
 
-**Leak surface — what the agent can see.** Credentials live in `/var/lib/toolkit/.config/toolkit/config.yaml` (mode 0600, owned by `_toolkit`). The agent UID can't read the file or list the directory, and tools never put credentials in argv, env, or output that the agent reads. CLIs that wrap external tools (Databricks, kubectl) inject credentials at exec time so the agent's home directory doesn't accumulate plaintext config.
+**Leak surface — what the agent can see.** Credentials live in `/var/lib/toolkit/.config/toolkit/config.yaml` (mode 0600, owned by `_toolkit`). The agent UID can't read the file or list the directory, and by default tools never put credentials in argv, env, or output that the agent reads. Two opt-in settings do expose a credential, because the CLI then runs as the agent's user: `run_in: caller` for guarded CLIs and `allow_bundles` for Databricks bundles.
 
 **Action surface — what the agent can do.** `toolkit-daemon` listens on a UNIX socket; the agent UID connects from the other side. Peer-UID enforcement (`getpeereid` / `SO_PEERCRED`) gates the connection, and every request runs through a typed dispatch handler — there is no path that takes raw SQL or shell input from the agent and runs it without going through a tool-specific check (write-target allowlist for SQL, allow/deny rule engine for guard).
 
@@ -45,8 +45,8 @@ For the full attacker model, bypass matrix, and deployment guidance, see [docs/t
 Toolkit is a safety kit that sits between AI agents and upstream services. Each tool in the kit:
 
 1. **Defers write authorisation to the database** — Postgres connections start with `default_transaction_read_only=on` at the server, so writes fail at the engine even if a query slips past the client. MS SQL relies on the SQL login's role (`db_datareader` for read-only); toolkit can't enforce this from the client, so configure your DB user accordingly.
-2. **Treats client-side write detection as defence-in-depth** — when a `writable_tables` allowlist is configured, toolkit parses each statement and rejects writes to tables outside the list before sending anything to the database. This is a sanity check on top of the DB-side controls in (1), not a substitute for them.
-3. **Reduces credential leak surface** — credentials live in a single config file owned by the `_toolkit` daemon user (mode 0600) and are injected into wrapped CLIs as env vars at exec time. Agents never see credentials in argv, in their config files, or in tool output.
+2. **Treats client-side write detection as defence-in-depth** — toolkit tokenises each statement and rejects unrecognised statements and writes to anything outside the `writable_tables` allowlist before sending anything to the database. This is a sanity check on top of the DB-side controls in (1), not a substitute for them.
+3. **Reduces credential leak surface** — credentials live in a single config file owned by the `_toolkit` daemon user (mode 0600) and are injected into wrapped CLIs as env vars at exec time. Agents don't see them unless you opt in with `run_in: caller` or `allow_bundles`.
 4. **Produces token-efficient output** — compact JSON with no decoration, no verbose metadata envelopes, and sensible default limits. Designed for direct consumption by LLMs.
 5. **Fails safely** — errors are returned as structured JSON (not stack traces), with credentials scrubbed from error messages.
 
@@ -83,6 +83,8 @@ Toolkit has two kinds of tool: **native clients** that implement protocol-level 
 | `tkpsql` | PostgreSQL | Query, describe, list schemas. Read-only by default (session-level enforcement). |
 | `tkmsql` | MS SQL Server | Query, describe, list schemas. Read-only enforced via `db_datareader` role. |
 | `tkdbr`  | Databricks | Unity Catalog, SQL queries, jobs/clusters/warehouses, bundle management. |
+| `tkop`   | 1Password | Find items and their `op://` references. Never returns a field value. |
+| `tkauth0` | Auth0 | List and inspect tenant resources. GET only, secrets redacted. |
 
 Native clients provide protocol-level safety (e.g., session-level read-only in Postgres) and type-aware JSON conversion. They dispatch requests to `toolkit-daemon` over a UNIX socket. See [docs/usage.md](docs/usage.md) for detailed command reference.
 
@@ -90,7 +92,7 @@ Native clients provide protocol-level safety (e.g., session-level read-only in P
 
 For tools where the main value is credential hiding and command gating, `toolkit guard` wraps any CLI with:
 
-- **Credential injection** — env vars fetched from the daemon, never stored locally.
+- **Credential injection** — env vars from the daemon's config. Hidden from the agent with `run_in: daemon`; visible to it with `run_in: caller`.
 - **Command allow/deny rules** — token-based matching for gated access.
 - **Raw passthrough** — preserves the wrapped CLI's original output format.
 

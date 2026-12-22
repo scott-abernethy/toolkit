@@ -77,5 +77,8 @@ tkmsql --conn onprem query --sql "SELECT * FROM orders WHERE status = 'pending'"
 
 - Default schema is `dbo` (unlike PostgreSQL's `public`)
 - Use `SELECT TOP N` instead of `LIMIT N` for row limits
-- Write operations (INSERT, UPDATE, DELETE), DDL (DROP, ALTER, CREATE), and EXEC are rejected unless the target table is in the `writable_tables` allowlist
+- Write operations (INSERT, UPDATE, DELETE), DDL (DROP, ALTER, CREATE), and EXEC are rejected unless the target is in the `writable_tables` allowlist. Local temp tables (`#t`) are always allowed
+- `OPENQUERY`, `OPENROWSET` and `OPENDATASOURCE` are always rejected
+- In `UPDATE` and `DELETE`, name the table itself, not an alias
+- Bracket column names that are reserved words, e.g. `[Load]`
 - For strongest read-only protection, configure the SQL login with only the `db_datareader` role

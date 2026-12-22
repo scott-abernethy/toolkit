@@ -6,7 +6,7 @@ Guidance for AI agents and human contributors working on toolkit. The same conte
 
 **Toolkit** is a security and access-control layer between AI coding agents and sensitive network services (datastores, execution environments, monitoring systems). It provides CLI tools that enforce safety boundaries (read-only by default, explicit write allowlists), hide credentials from agent context, and produce token-efficient JSON output. Built as a Cargo workspace in Rust.
 
-`toolkit-daemon` runs as a dedicated `_toolkit` system user that owns the config; CLI tools (`tkpsql`, `tkmsql`, `tkdbr`) connect over a UNIX socket with peer-UID enforcement. The `toolkit guard` fetches config from the daemon but executes wrapped CLIs locally (preserving streaming and interactivity).
+`toolkit-daemon` runs as a dedicated `_toolkit` system user that owns the config; CLI tools (`tkpsql`, `tkmsql`, `tkdbr`) connect over a UNIX socket with peer-UID enforcement. The `toolkit guard` runs wrapped CLIs either in the daemon (credentials hidden) or locally (streaming and interactivity preserved, credentials visible to the caller).
 
 ## Build & Development Commands
 
@@ -38,6 +38,8 @@ crates/
   psql/     # tkpsql binary + lib — PostgreSQL query tool
   msql/     # tkmsql binary + lib — MS SQL Server query tool
   dbr/      # tkdbr binary + lib — Databricks CLI wrapper
+  op/       # tkop binary + lib — 1Password metadata (never values)
+  auth0/    # tkauth0 binary + lib — read-only Auth0 inspection
   daemon/   # toolkit-daemon binary — separate-UID dispatch process
   toolkit/  # toolkit binary — daemon config management + CLI guard
 hooks/      # harness hook recipes (Claude Code, opencode)
@@ -79,6 +81,7 @@ If one connection is configured, `--conn` is optional; if multiple exist, `--con
 ### `tkmsql` (MS SQL Server)
 
 - Read-only enforcement relies on the SQL login's role (`db_datareader` for read-only)
+- Unlike Postgres there is no read-only session, so `common::sql` must fail closed: refuse what it doesn't recognise
 - Same write-detection logic and `writable_tables` allowlist as `tkpsql` (shared in `common::sql`)
 - Async runtime (`tiberius` over tokio) — distinct from `tkpsql`'s sync `postgres` driver
 - Supports on-prem servers with self-signed certs (`trust_cert: true`)
@@ -90,15 +93,24 @@ If one connection is configured, `--conn` is optional; if multiple exist, `--con
 - Wraps Databricks CLI and REST API; credentials injected via env vars (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`)
 - All read operations are safe by default; `allow_job_runs = true` required to trigger jobs
 - `query` uses the same write-detection + `writable_tables` allowlist as `tkpsql`/`tkmsql` (shared in `common::sql`): writes/DDL (INSERT, CREATE TABLE, DROP TABLE, ...) are denied unless the target table is listed
-- Bundle operations: `validate`, `deploy`, `run`, `destroy`
+- Bundle operations: `validate`, `deploy`, `run`, `destroy`. They run as the caller, which exposes the token, so they need `allow_bundles: true`. Never run them in the daemon: a bundle can define build commands
 - Commands: `catalogs`, `schemas`, `tables`, `jobs`, `runs`, `clusters`, `warehouses`, `bundle`, `query`, `auth login`
 - Output includes sensible defaults (e.g., `--limit 25` for jobs, `--limit 100` for queries)
 - `tkdbr auth login` runs the native OAuth U2M (PKCE) flow in user space, then sends tokens to the daemon via socket to store securely in `_toolkit`'s home
 
+### `tkop` (1Password) and `tkauth0` (Auth0)
+
+- Both wrap the vendor CLI, but **the daemon runs it** (`common::cli`), so the credential never crosses the socket. These sections, and `psql`, `msql` and `dbr`, are listed in `guard::DAEMON_ONLY_SECTIONS`, which guard refuses to serve
+- `tkop` returns item metadata and `op://` references. Output is built from an allowlist of keys; never add an operation that returns a field value
+- `tkauth0` only issues `auth0 api get` against the fixed `Resource` enum and redacts secret-bearing keys. Never accept a raw method, path or body from the caller
+- Any caller-supplied value placed in argv must go through `common::cli::check_arg`
+- Commands: `tkop vaults|items|describe`, `tkauth0 list|get <resource>`
+
 ### `toolkit guard` (CLI Guard)
 
 - Wraps any CLI with credential injection and command allow/deny rules, configured entirely in YAML
-- Guard config is fetched from the daemon via socket (`guard/config` op); rule checking and CLI execution happen locally, preserving streaming and interactivity
+- A connection with `env` must set `run_in`. `daemon`: the daemon checks the rules and runs the CLI in a sandbox that can't open toolkit's own files (`guard/exec` op, macOS only, captured output). `caller`: config including `env` is sent to the caller (`guard/config` op), which runs the CLI locally, preserving streaming and interactivity
+- `guard/config` must never return `env` for a `run_in: daemon` connection
 - New services added via config, not new Rust crates — use for CLIs that already produce usable output
 - Token-based allow/deny rules with `|` alternatives for plurals/aliases (e.g. `"get pod|pods"`)
 - `toolkit install` generates wrapper scripts named `tk<app>-<conn>` into the `install_path` from config (defaults to `$HOME/.local/bin`)
@@ -176,6 +188,7 @@ dbr:
       DATABRICKS_TOKEN: dapi...
       DATABRICKS_WAREHOUSE_ID: abc123
     allow_job_runs: false
+    allow_bundles: false
     bundle_target: dev
 
 daemon:

@@ -288,14 +288,10 @@ async fn exec_query(
 // ---------------------------------------------------------------------------
 
 pub async fn run_query(config: &ConnConfig, sql: &str) -> Result<QueryResponse> {
-    // Authorise every write target individually. Multi-statement input like
-    // `INSERT INTO allowed; DELETE FROM forbidden` only passes if every
-    // target is on the allowlist. Read-only enforcement on MSSQL relies on
-    // the SQL login's role (db_datareader); the allowlist is client-side
-    // defence-in-depth.
-    for table in sql::detect_write_targets(sql) {
-        sql::assert_write_allowed(config.writable_tables.as_ref(), &table)?;
-    }
+    // Every write in the batch must be on the allowlist. SQL Server has no
+    // read-only session mode, so the login's role (db_datareader) is the real
+    // boundary and this check is defence-in-depth.
+    sql::authorise(sql, sql::Dialect::Mssql, config.writable_tables.as_ref())?;
     let (columns, rows) = exec_query(config, sql, &[]).await?;
     Ok(QueryResponse::new(columns, rows))
 }
